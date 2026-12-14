@@ -1,0 +1,444 @@
+"use client";
+
+import React, { useState, useEffect, useRef } from "react";
+import Link from "next/link";
+import { useAuth } from "@/context/AuthContext";
+import { useCart } from "@/context/CartContext";
+import { api, getToken } from "@/lib/api";
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+export default function TryOnModal({ isOpen, onClose, product, selectedSize = "M" }) {
+  const { user, isAuthenticated } = useAuth();
+  const { addToCart } = useCart();
+
+  // User photo state
+  const [hasPhoto, setHasPhoto] = useState(false);
+  const [checkingPhoto, setCheckingPhoto] = useState(true);
+  const [userPhotoBlob, setUserPhotoBlob] = useState(null);
+
+  // Try-on job state: 'idle' | 'running' | 'done' | 'failed'
+  const [jobState, setJobState] = useState("idle");
+  const [jobId, setJobId] = useState(null);
+  const [resultImageBlob, setResultImageBlob] = useState(null);
+  const [errorMessage, setErrorMessage] = useState("");
+  // debugError: short technical reason, shown only in development mode
+  const [debugError, setDebugError] = useState("");
+  const [addedToCartSuccess, setAddedToCartSuccess] = useState(false);
+
+  // Polling timer reference
+  const pollTimerRef = useRef(null);
+
+  // Clean up timers and blob URLs on close/unmount
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+    };
+  }, []);
+
+  // Check user profile & load photo_1 blob URL when modal opens
+  useEffect(() => {
+    if (!isOpen) {
+      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      return;
+    }
+
+    setJobState("idle");
+    setErrorMessage("");
+    setDebugError("");
+    setAddedToCartSuccess(false);
+
+    async function checkUserPhoto() {
+      if (!isAuthenticated) {
+        setCheckingPhoto(false);
+        setHasPhoto(false);
+        return;
+      }
+
+      setCheckingPhoto(true);
+      try {
+        const profile = await api.get("/profile");
+        if (profile?.photo_1) {
+          setHasPhoto(true);
+          // Load private photo_1 as a blob URL
+          const token = getToken();
+          const res = await fetch(`${API_BASE_URL}/profile/photo/1`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const blob = await res.blob();
+            setUserPhotoBlob(URL.createObjectURL(blob));
+          }
+        } else {
+          setHasPhoto(false);
+        }
+      } catch (err) {
+        console.warn("Could not verify user photo:", err);
+        setHasPhoto(false);
+      } finally {
+        setCheckingPhoto(false);
+      }
+    }
+
+    checkUserPhoto();
+  }, [isOpen, isAuthenticated]);
+
+  // Fetch generated result image as blob URL
+  const fetchResultBlob = async (id) => {
+    const token = getToken();
+    try {
+      const res = await fetch(`${API_BASE_URL}/tryon/${id}/image`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        setResultImageBlob(url);
+        setJobState("done");
+      } else {
+        throw new Error("Could not retrieve generated try-on image.");
+      }
+    } catch (err) {
+      setErrorMessage(err.message || "Failed to load result image.");
+      setJobState("failed");
+    }
+  };
+
+  // Start polling job status every 3 seconds
+  const startPolling = (id) => {
+    if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+
+    pollTimerRef.current = setInterval(async () => {
+      try {
+        const statusData = await api.get(`/tryon/${id}`);
+        if (statusData.status === "done") {
+          clearInterval(pollTimerRef.current);
+          await fetchResultBlob(id);
+        } else if (statusData.status === "failed") {
+          clearInterval(pollTimerRef.current);
+          setErrorMessage(
+            statusData.error ||
+              "The AI trial room is currently busy with high demand. Please try again shortly."
+          );
+          // Capture technical reason for dev-mode display
+          if (statusData.debug_error) {
+            setDebugError(statusData.debug_error);
+          }
+          setJobState("failed");
+        }
+      } catch (err) {
+        console.warn("Polling error:", err);
+      }
+    }, 3000);
+  };
+
+  // Generate Try-On Handler
+  const handleGenerate = async () => {
+    if (!product?.id) return;
+
+    setJobState("running");
+    setErrorMessage("");
+    setDebugError("");
+    setResultImageBlob(null);
+
+    try {
+      const data = await api.post("/tryon", { product_id: product.id });
+      setJobId(data.job_id);
+
+      // If already cached and done, fetch image immediately!
+      if (data.status === "done") {
+        await fetchResultBlob(data.job_id);
+      } else {
+        // Otherwise start polling every 3 seconds
+        startPolling(data.job_id);
+      }
+    } catch (err) {
+      setErrorMessage(
+        err.message || "Failed to initiate try-on job. Please try again."
+      );
+      setJobState("failed");
+    }
+  };
+
+  // Add to Bag from Result View
+  const handleAddResultToCart = async () => {
+    try {
+      await addToCart(product.id, selectedSize || product.sizes?.[0] || "M", 1);
+      setAddedToCartSuccess(true);
+      setTimeout(() => setAddedToCartSuccess(false), 3000);
+    } catch (err) {
+      alert(err.message || "Could not add to shopping bag.");
+    }
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-stone-950/80 backdrop-blur-md animate-in fade-in duration-150">
+      <div className="bg-white rounded-3xl max-w-2xl w-full shadow-2xl border border-stone-200 overflow-hidden flex flex-col max-h-[90vh]">
+        
+        {/* MODAL HEADER */}
+        <div className="p-5 sm:p-6 border-b border-stone-100 flex items-center justify-between bg-stone-50/50">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-stone-900 text-amber-400 flex items-center justify-center font-bold text-base shadow-sm">
+              ✦
+            </div>
+            <div>
+              <h3 className="font-extrabold text-stone-900 text-base sm:text-lg">
+                Virtual AI Fitting Room
+              </h3>
+              <p className="text-xs text-stone-500">
+                {product?.name} (${product?.price?.toFixed(2)})
+              </p>
+            </div>
+          </div>
+
+          <button
+            onClick={onClose}
+            className="w-8 h-8 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-500 hover:text-stone-900 flex items-center justify-center text-sm transition-colors"
+            id="tryon-modal-close-btn"
+          >
+            ✕
+          </button>
+        </div>
+
+        {/* MODAL BODY */}
+        <div className="p-6 overflow-y-auto flex-1">
+          
+          {/* CASE 1: NOT LOGGED IN */}
+          {!isAuthenticated ? (
+            <div className="py-8 text-center max-w-md mx-auto">
+              <div className="w-16 h-16 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center mx-auto text-3xl mb-4">
+                🔒
+              </div>
+              <h4 className="text-xl font-bold text-stone-900 mb-2">
+                Sign in to use the Virtual Trial Room
+              </h4>
+              <p className="text-sm text-stone-500 leading-relaxed mb-6">
+                Your body photos are strictly private to you. Please log in to your account to upload and preview garments on your frame.
+              </p>
+              <div className="flex gap-3 justify-center">
+                <Link
+                  href={`/login?redirect=/products/${product?.id}`}
+                  className="px-6 py-3 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-bold text-xs shadow-sm transition-all"
+                >
+                  Log In
+                </Link>
+                <Link
+                  href="/register"
+                  className="px-6 py-3 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs transition-all"
+                >
+                  Create Account
+                </Link>
+              </div>
+            </div>
+          ) : checkingPhoto ? (
+            /* CHECKING PHOTO SKELETON */
+            <div className="py-16 text-center">
+              <div className="inline-block animate-spin w-8 h-8 border-4 border-stone-900 border-t-transparent rounded-full mb-3" />
+              <p className="text-xs font-semibold text-stone-500">
+                Checking your private fit profile...
+              </p>
+            </div>
+          ) : !hasPhoto ? (
+            /* CASE 2: LOGGED IN BUT NO SAVED PHOTO */
+            <div className="py-8 text-center max-w-md mx-auto">
+              <div className="w-16 h-16 rounded-2xl bg-purple-50 text-purple-700 flex items-center justify-center mx-auto text-3xl mb-4">
+                🧍
+              </div>
+              <h4 className="text-xl font-bold text-stone-900 mb-2">
+                No full-body photo found
+              </h4>
+              <p className="text-sm text-stone-500 leading-relaxed mb-6">
+                To try on this garment, please upload your full-body photo in your private Fit Profile first.
+              </p>
+              <Link
+                href="/profile"
+                className="inline-block px-6 py-3 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-bold text-xs shadow-sm transition-all"
+                id="modal-goto-profile-btn"
+              >
+                Go to Profile &amp; Upload Photo →
+              </Link>
+            </div>
+          ) : jobState === "running" ? (
+            /* CASE 3: INFERENCE RUNNING */
+            <div className="py-12 text-center max-w-md mx-auto space-y-4">
+              <div className="w-16 h-16 rounded-full bg-stone-900 text-amber-400 flex items-center justify-center mx-auto text-2xl font-bold animate-pulse">
+                ✦
+              </div>
+              <h4 className="text-lg font-bold text-stone-900">
+                Generating your virtual try-on...
+              </h4>
+              <p className="text-xs sm:text-sm text-stone-500 leading-relaxed">
+                Generating, this can take up to a minute. Our AI model is accurately warping and blending the garment onto your posture.
+              </p>
+              <div className="w-full bg-stone-100 rounded-full h-2 overflow-hidden mt-6">
+                <div className="bg-stone-900 h-2 rounded-full animate-indeterminate" />
+              </div>
+            </div>
+          ) : jobState === "done" && resultImageBlob ? (
+            /* CASE 4: RESULT IMAGE DONE */
+            <div className="space-y-6 animate-in zoom-in-95 duration-200">
+              <div className="relative aspect-[3/4] max-h-[460px] mx-auto bg-stone-100 rounded-2xl overflow-hidden border border-stone-200 shadow-md">
+                <img
+                  src={resultImageBlob}
+                  alt="Virtual Try-On Result"
+                  className="w-full h-full object-contain bg-stone-950"
+                  id="tryon-result-img"
+                />
+                <span className="absolute top-3 left-3 px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-stone-900/90 text-amber-300 backdrop-blur-sm shadow-sm">
+                  ✦ AI Try-On Result
+                </span>
+              </div>
+
+              {addedToCartSuccess && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs text-center font-bold">
+                  ✓ Successfully added to your shopping bag!
+                </div>
+              )}
+
+              {/* ACTION BUTTONS: Download, Try again, Add to cart */}
+              <div className="flex flex-col sm:flex-row gap-3">
+                <a
+                  href={resultImageBlob}
+                  download={`tryon_${product?.id || "out"}.png`}
+                  className="flex-1 py-3 px-4 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 text-center text-xs font-bold transition-all flex items-center justify-center gap-1.5"
+                  id="download-result-btn"
+                >
+                  <span>⬇</span> Download Image
+                </a>
+
+                <button
+                  onClick={handleGenerate}
+                  className="flex-1 py-3 px-4 rounded-xl bg-stone-200 hover:bg-stone-300 text-stone-900 text-center text-xs font-bold transition-all"
+                  id="try-again-btn"
+                >
+                  Try Again
+                </button>
+
+                <button
+                  onClick={handleAddResultToCart}
+                  className="flex-1 py-3 px-4 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-center text-xs font-bold shadow-sm transition-all"
+                  id="add-result-cart-btn"
+                >
+                  Add to Cart
+                </button>
+              </div>
+            </div>
+          ) : jobState === "failed" ? (
+            /* CASE 5: INFERENCE FAILED */
+            <div className="py-8 text-center max-w-md mx-auto space-y-4">
+              <div className="w-14 h-14 rounded-full bg-amber-50 text-amber-700 flex items-center justify-center mx-auto text-2xl font-bold">
+                ⚠️
+              </div>
+              <h4 className="text-lg font-bold text-stone-900">
+                Try-On Unavailable
+              </h4>
+              <p className="text-xs sm:text-sm text-stone-600 leading-relaxed bg-amber-50/60 p-4 rounded-2xl border border-amber-200/60">
+                {errorMessage ||
+                  "The AI trial room is currently busy with high demand. Please try again shortly."}
+              </p>
+
+              {/* Dev-mode debug info: only visible in development, never in production */}
+              {process.env.NODE_ENV === "development" && debugError && (
+                <p
+                  style={{
+                    fontFamily: "monospace",
+                    fontSize: "11px",
+                    color: "#9ca3af",
+                    wordBreak: "break-all",
+                    textAlign: "left",
+                    background: "#f9fafb",
+                    border: "1px solid #e5e7eb",
+                    borderRadius: "8px",
+                    padding: "8px 10px",
+                    marginTop: "4px",
+                  }}
+                >
+                  <strong style={{ color: "#6b7280" }}>debug_error:</strong>{" "}
+                  {debugError}
+                </p>
+              )}
+
+              <div className="flex gap-3 justify-center pt-2">
+                <button
+                  onClick={handleGenerate}
+                  className="px-6 py-2.5 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-bold text-xs shadow-sm transition-all"
+                  id="tryon-retry-btn"
+                >
+                  Retry Now
+                </button>
+                <button
+                  onClick={onClose}
+                  className="px-6 py-2.5 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs transition-all"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          ) : (
+            /* CASE 6: READY TO GENERATE (SIDE-BY-SIDE PREVIEW) */
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 gap-4">
+                {/* User Fit Photo */}
+                <div className="flex flex-col items-center">
+                  <div className="w-full aspect-[3/4] bg-stone-100 rounded-2xl overflow-hidden border border-stone-200 relative">
+                    {userPhotoBlob && (
+                      <img
+                        src={userPhotoBlob}
+                        alt="Your Body Photo"
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                    <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded text-[10px] font-bold bg-white/90 text-stone-900 shadow-xs">
+                      Your Photo
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-stone-500 font-medium mt-2">
+                    Primary Profile Photo
+                  </span>
+                </div>
+
+                {/* Garment Photo */}
+                <div className="flex flex-col items-center">
+                  <div className="w-full aspect-[3/4] bg-stone-100 rounded-2xl overflow-hidden border border-stone-200 relative">
+                    <img
+                      src={product?.image_url}
+                      alt={product?.name}
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded text-[10px] font-bold bg-white/90 text-stone-900 shadow-xs">
+                      Garment
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-stone-500 font-medium mt-2 truncate max-w-full">
+                    {product?.name}
+                  </span>
+                </div>
+              </div>
+
+              {/* GENERATE BUTTON */}
+              <button
+                type="button"
+                onClick={handleGenerate}
+                className="w-full py-4 px-6 rounded-2xl bg-stone-900 hover:bg-stone-800 text-amber-300 font-extrabold text-sm shadow-md active:scale-[0.99] transition-all flex items-center justify-center gap-2"
+                id="generate-tryon-btn"
+              >
+                <span>✦</span> Generate Virtual Try-On
+              </button>
+            </div>
+          )}
+
+        </div>
+
+        {/* MODAL FOOTER NOTE */}
+        <div className="px-6 py-3 bg-stone-50 border-t border-stone-100 text-center">
+          <p className="text-[11px] text-stone-500 font-medium">
+            ✦ AI preview. Real fit may differ.
+          </p>
+        </div>
+
+      </div>
+    </div>
+  );
+}

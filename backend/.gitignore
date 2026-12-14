@@ -1,0 +1,20 @@
+# Environment variables and secrets
+.env
+*.env
+
+# SQLite database files
+*.db
+shop.db
+tryon_shop.db
+
+# User uploaded photos (private) and generated try-on results
+uploads/
+results/
+debug_out.png
+out.png
+
+# Python Virtual Environment and caches
+venv/
+.venv/
+__pycache__/
+*.pyc

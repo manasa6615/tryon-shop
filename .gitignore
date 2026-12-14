@@ -1,0 +1,25 @@
+# Environment variables and secrets
+.env
+*.env
+backend/.env
+backend/*.env
+frontend/.env*
+!frontend/.env.local.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.sqlite3
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+build/
+dist/
+.DS_Store
+Thumbs.db

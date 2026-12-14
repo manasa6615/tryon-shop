@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+python-multipart
+python-dotenv
+gradio_client
+sqlalchemy
+python-jose[cryptography]
+bcrypt
+Pillow
