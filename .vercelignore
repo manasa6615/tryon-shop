@@ -1,0 +1,53 @@
+﻿# ===========================================================================
+# .vercelignore — files excluded from every Vercel deployment upload
+# ===========================================================================
+
+# ── Secrets & local environment files ──────────────────────────────────────
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+frontend/.env.local
+frontend/.env.local.*
+!frontend/.env.local.example
+
+# ── Databases (local SQLite only; Neon is used in production) ───────────────
+*.db
+backend/*.db
+
+# ── User-uploaded photos and try-on results (Vercel Blob in production) ─────
+backend/uploads/
+backend/results/
+
+# ── Python virtual environments ───────────────────────────────────────────────
+.venv/
+venv/
+backend/venv/
+
+# ── Node.js dependencies ─────────────────────────────────────────────────────
+node_modules/
+frontend/node_modules/
+
+# ── Next.js build output ──────────────────────────────────────────────────────
+.next/
+frontend/.next/
+
+# ── Vercel CLI internal directory ─────────────────────────────────────────────
+.vercel/
+
+# ── Python bytecode & test caches ────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# ── Debug / scratch files (not needed in production) ─────────────────────────
+backend/debug_*.py
+backend/debug_out.png
+backend/out.png
+backend/backend.env
+backend/test_startup.db
+backend/test_tryon.py
