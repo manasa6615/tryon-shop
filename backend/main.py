@@ -21,10 +21,38 @@ async def lifespan(app: FastAPI):
     Lifespan context manager runs before the app starts accepting requests.
     Validates secrets, initializes local SQLite tables if applicable, and checks storage mode.
     """
-    # 1. Refuse to start if JWT_SECRET is missing or empty
-    jwt_secret = os.getenv("JWT_SECRET")
-    if not jwt_secret or not jwt_secret.strip():
-        raise RuntimeError("FATAL: Refusing to start because JWT_SECRET is missing from backend/.env")
+    # 1. Refuse to start if JWT_SECRET is missing, empty, or a known placeholder/default.
+    #    The secret itself is never printed; only its structural defects are reported.
+    jwt_secret = os.getenv("JWT_SECRET", "")
+    _PLACEHOLDER_FRAGMENTS = (
+        "your_jwt_secret",
+        "change_in_production",
+        "changeme",
+        "change-me",
+        "placeholder",
+        "secret_key_here",
+        "default",
+        "example",
+        "replace",
+        "todo",
+    )
+    _secret_lower = jwt_secret.strip().lower()
+    if not _secret_lower:
+        raise RuntimeError(
+            "FATAL: JWT_SECRET is missing or empty. "
+            "Set a strong random secret (≥32 chars) in your environment variables."
+        )
+    if any(frag in _secret_lower for frag in _PLACEHOLDER_FRAGMENTS):
+        raise RuntimeError(
+            "FATAL: JWT_SECRET appears to be a placeholder or default value. "
+            "Set a strong random secret (≥32 chars) in your environment variables."
+        )
+    if len(jwt_secret.strip()) < 32:
+        raise RuntimeError(
+            "FATAL: JWT_SECRET must be at least 32 characters long. "
+            "Set a strong random secret in your environment variables."
+        )
+    del _secret_lower  # do not keep the lowercased secret in memory
 
     # 2. Initialize local SQLite tables & seed sample products if empty
     #    (Postgres deployments are managed via Alembic migrations and seed.py)
@@ -59,25 +87,33 @@ app = FastAPI(
 # -----------------------------------------------------------------------------
 # Cross-Origin Resource Sharing (CORS) Setup
 # -----------------------------------------------------------------------------
-# Allows the Next.js frontend (running at http://localhost:3000) to communicate
-# with this FastAPI backend without browser CORS blocking.
-local_origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-configured_origins = [
-    origin.strip().rstrip("/")
-    for origin in os.getenv("FRONTEND_ORIGINS", "").split(",")
-    if origin.strip()
-]
-origins = list(dict.fromkeys([*local_origins, *configured_origins]))
+# In production / Vercel, restrict CORS strictly to FRONTEND_ORIGINS.
+# Localhost origins are included only in non-production local development.
+def get_allowed_origins() -> list[str]:
+    configured_origins = [
+        origin.strip().rstrip("/")
+        for origin in os.getenv("FRONTEND_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+    is_prod = bool(os.getenv("VERCEL")) or os.getenv("ENV", "").lower() == "production"
+    if is_prod:
+        return list(dict.fromkeys(configured_origins))
+
+    local_origins = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+    return list(dict.fromkeys([*local_origins, *configured_origins]))
+
+
+origins = get_allowed_origins()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Include Routers
@@ -103,7 +139,6 @@ def read_root():
         "status": "online",
         "service": "TryOn Shop FastAPI Backend",
         "docs_url": "/docs",
-        "allowed_origins": origins,
     }
 
 
