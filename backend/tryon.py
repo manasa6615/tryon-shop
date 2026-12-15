@@ -1,6 +1,7 @@
+import io
 import logging
 import os
-import shutil
+import tempfile
 import urllib.request
 import uuid
 from datetime import datetime
@@ -22,13 +23,20 @@ from fastapi import (
     Request,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-# Import database models, dependencies, and authentication
+# Import database models, dependencies, authentication, and storage
 from auth import get_current_user
 from db import Product, SessionLocal, TryonJob, User, get_db
+from storage import (
+    is_blob_enabled,
+    materialize_for_processing,
+    read_private_bytes,
+    save_private_bytes,
+    to_local_path,
+)
 
 # -----------------------------------------------------------------------------
 # Configuration & Secret Loading
@@ -36,16 +44,17 @@ from db import Product, SessionLocal, TryonJob, User, get_db
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-# Project rule: HF_TOKEN read from backend/.env only. Never hardcode or print.
+# Project rule: HF_TOKEN read from backend/.env / env only. Never hardcode or print.
 HF_TOKEN = os.getenv("HF_TOKEN")
 
-UPLOADS_DIR = BASE_DIR / "uploads"
-RESULTS_DIR = BASE_DIR / "results"
-GARMENTS_DIR = UPLOADS_DIR / "garments"
-
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-GARMENTS_DIR.mkdir(parents=True, exist_ok=True)
+# 4 MB limit for custom garment uploads (matches Vercel ~4.5 MB request body cap)
+MAX_GARMENT_SIZE_BYTES = 4 * 1024 * 1024
+ALLOWED_GARMENT_MIME_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
 
 router = APIRouter(prefix="/tryon", tags=["Virtual Try-On"])
 
@@ -86,20 +95,36 @@ class TryonStatusResponse(BaseModel):
 # -----------------------------------------------------------------------------
 # Background Task Worker for Hugging Face IDM-VTON
 # -----------------------------------------------------------------------------
+def _cleanup_temp_output(output_filepath: Optional[str]) -> None:
+    """Remove temporary output file created by gradio_client inside tempdir."""
+    if not output_filepath:
+        return
+    try:
+        out_path = Path(output_filepath).resolve()
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if tmp_root in out_path.parents and out_path.is_file():
+            out_path.unlink()
+    except OSError:
+        pass
+
+
 def run_tryon_inference(
     job_id: int,
     user_id: int,
-    person_image_path: str,
-    garment_image_path: str,
+    person_storage_key: str,
+    garment_storage_key: Optional[str],
     garment_description: str,
+    garment_static_path: Optional[str] = None,
 ):
     """
     Background worker executed after FastAPI returns the job_id.
     Connects to Hugging Face Space 'yisol/IDM-VTON' using gradio_client.
+    Materializes private blobs in /tmp when running in Blob mode and cleans them up.
     Updates the database row to 'done' or 'failed'.
     """
     # Create an independent database session for background task
     db = SessionLocal()
+    output_filepath = None
     try:
         job = db.query(TryonJob).filter(TryonJob.id == job_id).first()
         if not job:
@@ -134,25 +159,41 @@ def run_tryon_inference(
             },
         )
 
-        # Call predict with required IDM-VTON parameters.
-        # denoise_steps minimum accepted by the Space is 20; use 30 (the Space default).
-        result = client.predict(
-            dict={
-                "background": handle_file(person_image_path),
-                "layers": [],
-                "composite": None,
-            },
-            garm_img=handle_file(garment_image_path),
-            garment_des=garment_description or "Clothing garment",
-            is_checked=True,
-            is_checked_crop=False,
-            denoise_steps=30,   # Space minimum is 20; 30 is the default
-            seed=42,
-            api_name="/tryon",
-        )
+        # Materialize person & garment images (downloads to /tmp in Blob mode, cleaned up in finally)
+        with materialize_for_processing("uploads", person_storage_key) as person_image_path:
+            if garment_storage_key:
+                with materialize_for_processing("garments", garment_storage_key) as garment_image_path:
+                    result = client.predict(
+                        dict={
+                            "background": handle_file(person_image_path),
+                            "layers": [],
+                            "composite": None,
+                        },
+                        garm_img=handle_file(garment_image_path),
+                        garment_des=garment_description or "Clothing garment",
+                        is_checked=True,
+                        is_checked_crop=False,
+                        denoise_steps=30,   # Space minimum is 20; 30 is the default
+                        seed=42,
+                        api_name="/tryon",
+                    )
+            else:
+                result = client.predict(
+                    dict={
+                        "background": handle_file(person_image_path),
+                        "layers": [],
+                        "composite": None,
+                    },
+                    garm_img=handle_file(garment_static_path),
+                    garment_des=garment_description or "Clothing garment",
+                    is_checked=True,
+                    is_checked_crop=False,
+                    denoise_steps=30,
+                    seed=42,
+                    api_name="/tryon",
+                )
 
         # Result handling: gradio_client returns a file path or a tuple/list of paths
-        output_filepath = None
         if isinstance(result, (tuple, list)) and len(result) > 0:
             output_filepath = result[0]
         elif isinstance(result, str):
@@ -161,14 +202,14 @@ def run_tryon_inference(
         if not output_filepath or not Path(output_filepath).exists():
             raise RuntimeError("Inference finished but no output image was generated.")
 
-        # Ensure user results directory exists: results/<user_id>/
-        user_results_dir = RESULTS_DIR / str(user_id)
-        user_results_dir.mkdir(parents=True, exist_ok=True)
-
-        # Save output image with unique filename
+        output_bytes = Path(output_filepath).read_bytes()
         result_filename = f"{job_id}_{uuid.uuid4().hex}.png"
-        target_path = user_results_dir / result_filename
-        shutil.copyfile(output_filepath, target_path)
+        save_private_bytes(
+            "results",
+            f"{user_id}/{result_filename}",
+            output_bytes,
+            content_type="image/png",
+        )
 
         # Mark job completed successfully
         job.status = "done"
@@ -206,6 +247,7 @@ def run_tryon_inference(
             job.debug_error = technical_reason  # visible in GET /tryon/{id} as debug_error
             db.commit()
     finally:
+        _cleanup_temp_output(output_filepath)
         db.close()
 
 
@@ -232,19 +274,18 @@ async def create_tryon_job(
             detail="Please upload your body photo in slot 1 before trying on clothes.",
         )
 
-    # Validate that photo_1 exists on disk and is a readable image
-    person_path = UPLOADS_DIR / str(current_user.id) / current_user.photo_1
-    if not person_path.exists():
+    person_storage_key = f"{current_user.id}/{current_user.photo_1}"
+    person_bytes = read_private_bytes("uploads", person_storage_key)
+    if person_bytes is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Your body photo in slot 1 was not found on disk. Please upload it again.",
+            detail="Your body photo in slot 1 was not found in storage. Please upload it again.",
         )
 
     # Validate the image is not corrupted (reject before it crashes the HF Space)
     try:
         from PIL import Image as PILImage
-        with PILImage.open(person_path) as im:
-            im.verify()   # raises on truncated / corrupt files
+        PILImage.open(io.BytesIO(person_bytes)).verify()   # raises on truncated / corrupt files
     except Exception as img_err:
         logger.warning(
             "User %d photo_1 failed verification: %s — asking them to re-upload.",
@@ -288,7 +329,8 @@ async def create_tryon_job(
         )
 
     product = None
-    garment_local_path = None
+    garment_storage_key: Optional[str] = None
+    garment_static_path: Optional[str] = None
     garment_identifier = ""
     garment_description = "Garment"
 
@@ -305,6 +347,7 @@ async def create_tryon_job(
         # ---------------------------------------------------------------------
         # 3. Cache Check
         # If the same user, product and photo already has a done job, return it!
+        # In Blob mode, avoid extra Blob API ops by trusting the DB state.
         # ---------------------------------------------------------------------
         cached_job = (
             db.query(TryonJob)
@@ -319,8 +362,12 @@ async def create_tryon_job(
         )
 
         if cached_job and cached_job.result_file:
-            cached_path = RESULTS_DIR / str(current_user.id) / cached_job.result_file
-            if cached_path.exists():
+            has_cached_file = (
+                True
+                if is_blob_enabled()
+                else to_local_path("results", f"{current_user.id}/{cached_job.result_file}").exists()
+            )
+            if has_cached_file:
                 return TryonJobResponse(
                     job_id=cached_job.id,
                     status="done",
@@ -330,36 +377,62 @@ async def create_tryon_job(
                     created_at=cached_job.created_at,
                 )
 
-        # Prepare garment local image (download remote URL if needed)
+        # Prepare garment image (cache remote URL in Blob or local garments dir)
         if product.image_url.startswith("http://") or product.image_url.startswith("https://"):
             cached_filename = f"prod_{product.id}_{uuid.uuid5(uuid.NAMESPACE_URL, product.image_url).hex}.jpg"
-            target_cached = GARMENTS_DIR / cached_filename
-            if not target_cached.exists():
+            existing_garment = read_private_bytes("garments", cached_filename)
+            if existing_garment is None:
                 try:
                     req = urllib.request.Request(
                         product.image_url,
                         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
                     )
-                    with urllib.request.urlopen(req, timeout=15) as resp, open(target_cached, "wb") as out_f:
-                        shutil.copyfileobj(resp, out_f)
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        garment_bytes = resp.read()
+                    save_private_bytes(
+                        "garments",
+                        cached_filename,
+                        garment_bytes,
+                        content_type="image/jpeg",
+                    )
                 except Exception as exc:
                     raise HTTPException(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                         detail=f"Failed to fetch product photo: {str(exc)}",
                     )
-            garment_local_path = str(target_cached)
+            garment_storage_key = cached_filename
         else:
-            garment_local_path = str(BASE_DIR / product.image_url.lstrip("/"))
+            garment_static_path = str(BASE_DIR / product.image_url.lstrip("/"))
 
     elif uploaded_garment:
-        # Save custom uploaded garment
+        # Validate MIME type, 4 MB limit, and Pillow readability before storing
+        garment_ct = (getattr(uploaded_garment, "content_type", None) or "").lower().strip()
+        if garment_ct not in ALLOWED_GARMENT_MIME_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported garment file type '{garment_ct}'. Only JPG, PNG, and WEBP images are allowed.",
+            )
+
         content = await uploaded_garment.read()
-        ext = Path(uploaded_garment.filename or "garment.jpg").suffix.lower() or ".jpg"
+        if len(content) > MAX_GARMENT_SIZE_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Garment image exceeds maximum allowed size of 4 MB (received {len(content) / (1024 * 1024):.2f} MB).",
+            )
+
+        try:
+            from PIL import Image as PILImage
+            PILImage.open(io.BytesIO(content)).verify()
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The uploaded garment image could not be read as a valid JPG, PNG, or WEBP image.",
+            )
+
+        ext = ALLOWED_GARMENT_MIME_TYPES[garment_ct]
         temp_garment_name = f"user_{current_user.id}_{uuid.uuid4().hex}{ext}"
-        target_garment_path = GARMENTS_DIR / temp_garment_name
-        with open(target_garment_path, "wb") as f:
-            f.write(content)
-        garment_local_path = str(target_garment_path)
+        save_private_bytes("garments", temp_garment_name, content, content_type=garment_ct)
+        garment_storage_key = temp_garment_name
         garment_identifier = temp_garment_name
         garment_description = "Custom uploaded garment"
 
@@ -380,9 +453,10 @@ async def create_tryon_job(
         run_tryon_inference,
         job_id=new_job.id,
         user_id=current_user.id,
-        person_image_path=str(person_path),
-        garment_image_path=garment_local_path,
+        person_storage_key=person_storage_key,
+        garment_storage_key=garment_storage_key,
         garment_description=garment_description,
+        garment_static_path=garment_static_path,
     )
 
     return TryonJobResponse(
@@ -464,15 +538,18 @@ def get_tryon_result_image(
             detail="No result file registered for this job.",
         )
 
-    image_path = RESULTS_DIR / str(current_user.id) / job.result_file
-    if not image_path.exists() or not image_path.is_file():
+    image_bytes = read_private_bytes("results", f"{current_user.id}/{job.result_file}")
+    if image_bytes is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Generated result image file not found on disk.",
+            detail="Generated result image file not found in storage.",
         )
 
-    return FileResponse(
-        path=image_path,
+    return Response(
+        content=image_bytes,
         media_type="image/png",
-        filename=f"tryon_result_{job.id}.png",
+        headers={
+            "Content-Disposition": f'inline; filename="tryon_result_{job.id}.png"',
+            "Cache-Control": "private, no-store",
+        },
     )

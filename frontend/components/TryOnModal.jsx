@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useAuth } from "@/context/AuthContext";
 import { useCart } from "@/context/CartContext";
 import { api, getToken, API_BASE_URL } from "@/lib/api";
+import { compressImageFile } from "@/lib/imageCompression";
 
 export default function TryOnModal({ isOpen, onClose, product, selectedSize = "M" }) {
   if (!isOpen) return null;
@@ -36,15 +37,26 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
   const [debugError, setDebugError] = useState("");
   const [addedToCartSuccess, setAddedToCartSuccess] = useState(false);
 
+  // Custom garment upload state (optional override for catalog garment)
+  const [customGarmentFile, setCustomGarmentFile] = useState(null);
+  const [customGarmentPreview, setCustomGarmentPreview] = useState(null);
+  const customGarmentInputRef = useRef(null);
+
   // Polling timer reference
   const pollTimerRef = useRef(null);
 
-  // Clean up timers on unmount
+  // Clean up timers and custom garment preview URL on unmount
   useEffect(() => {
     return () => {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (customGarmentPreview) URL.revokeObjectURL(customGarmentPreview);
+    };
+  }, [customGarmentPreview]);
 
   // Load user profile & photo_1 blob URL while modal is mounted
   useEffect(() => {
@@ -138,9 +150,31 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
     }, 3000);
   };
 
+  const handleCustomGarmentSelect = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setErrorMessage("");
+    try {
+      const compressed = await compressImageFile(file);
+      if (customGarmentPreview) URL.revokeObjectURL(customGarmentPreview);
+      setCustomGarmentFile(compressed);
+      setCustomGarmentPreview(URL.createObjectURL(compressed));
+    } catch (err) {
+      setErrorMessage(err.message || "Could not prepare custom garment image.");
+    }
+  };
+
+  const clearCustomGarment = () => {
+    if (customGarmentPreview) URL.revokeObjectURL(customGarmentPreview);
+    setCustomGarmentFile(null);
+    setCustomGarmentPreview(null);
+  };
+
   // Generate Try-On Handler
   const handleGenerate = async () => {
-    if (!product?.id) return;
+    if (!product?.id && !customGarmentFile) return;
 
     setJobState("running");
     setErrorMessage("");
@@ -148,7 +182,14 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
     setResultImageBlob(null);
 
     try {
-      const data = await api.post("/tryon", { product_id: product.id });
+      let data;
+      if (customGarmentFile) {
+        const formData = new FormData();
+        formData.append("garment_file", customGarmentFile);
+        data = await api.post("/tryon", formData);
+      } else {
+        data = await api.post("/tryon", { product_id: product.id });
+      }
       setJobId(data.job_id);
 
       // If already cached and done, fetch image immediately!
@@ -407,19 +448,51 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
                 <div className="flex flex-col items-center">
                   <div className="w-full aspect-[3/4] bg-stone-100 rounded-2xl overflow-hidden border border-stone-200 relative">
                     <img
-                      src={product?.image_url}
-                      alt={product?.name}
+                      src={customGarmentPreview || product?.image_url}
+                      alt={customGarmentFile ? "Custom Garment" : product?.name}
                       className="w-full h-full object-cover"
                     />
                     <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded text-[10px] font-bold bg-white/90 text-stone-900 shadow-xs">
-                      Garment
+                      {customGarmentFile ? "Custom Garment" : "Garment"}
                     </span>
                   </div>
                   <span className="text-[11px] text-stone-500 font-medium mt-2 truncate max-w-full">
-                    {product?.name}
+                    {customGarmentFile ? customGarmentFile.name : product?.name}
                   </span>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <input
+                      ref={customGarmentInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      onChange={handleCustomGarmentSelect}
+                      className="hidden"
+                      id="custom-garment-file-input"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => customGarmentInputRef.current?.click()}
+                      className="text-[11px] font-bold text-stone-700 hover:text-stone-900 underline"
+                    >
+                      {customGarmentFile ? "Change garment" : "Upload custom garment"}
+                    </button>
+                    {customGarmentFile && (
+                      <button
+                        type="button"
+                        onClick={clearCustomGarment}
+                        className="text-[11px] font-bold text-red-600 hover:text-red-700 underline"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
+
+              {errorMessage && (
+                <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2 text-center">
+                  {errorMessage}
+                </p>
+              )}
 
               {/* GENERATE BUTTON */}
               <button

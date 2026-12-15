@@ -1,33 +1,25 @@
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
-# Import database initialization, dependencies, and routers
+# Import database initialization, dependencies, storage, and routers
 from db import IS_SQLITE, init_db, get_db
+from storage import LOCAL_ROOTS, is_blob_enabled
 import auth
 import products
 import profile
 import tryon
 from seed import seed_products
 
-# Ensure directory paths for private user uploads and generated try-on results
-BASE_DIR = Path(__file__).resolve().parent
-UPLOADS_DIR = BASE_DIR / "uploads"
-RESULTS_DIR = BASE_DIR / "results"
-
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Lifespan context manager runs before the app starts accepting requests.
-    Validates secrets, initializes SQLite database tables, and verifies directories.
+    Validates secrets, initializes local SQLite tables if applicable, and checks storage mode.
     """
     # 1. Refuse to start if JWT_SECRET is missing or empty
     jwt_secret = os.getenv("JWT_SECRET")
@@ -40,8 +32,13 @@ async def lifespan(app: FastAPI):
         init_db()
         print("[INFO] SQLite database initialized successfully (tables created if not present).")
         seed_products()
-    print(f"[INFO] Uploads directory ready at: {UPLOADS_DIR}")
-    print(f"[INFO] Results directory ready at: {RESULTS_DIR}")
+
+    if is_blob_enabled():
+        print("[INFO] Storage mode: Vercel Blob (private store)")
+    else:
+        LOCAL_ROOTS["uploads"].mkdir(parents=True, exist_ok=True)
+        LOCAL_ROOTS["results"].mkdir(parents=True, exist_ok=True)
+        print(f"[INFO] Storage mode: Local fallback ({LOCAL_ROOTS['uploads']})")
 
     yield
     # Shutdown actions (if any) can be placed here
@@ -125,6 +122,5 @@ def health_check(db: Session = Depends(get_db)):
     return {
         "status": "healthy",
         "database": db_status,
-        "uploads_dir_exists": UPLOADS_DIR.exists(),
-        "results_dir_exists": RESULTS_DIR.exists(),
+        "storage_mode": "vercel_blob" if is_blob_enabled() else "local",
     }

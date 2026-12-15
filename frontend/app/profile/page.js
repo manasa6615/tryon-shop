@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
 import { api, getToken, API_BASE_URL } from "@/lib/api";
+import { compressImageFile } from "@/lib/imageCompression";
 
 export default function ProfilePage() {
   const router = useRouter();
@@ -156,8 +157,9 @@ export default function ProfilePage() {
     setFeedbackMessage(null);
 
     try {
+      const preparedFile = await compressImageFile(file);
       const formData = new FormData();
-      formData.append("file", file);
+      formData.append("file", preparedFile);
 
       const token = getToken();
       const res = await fetch(`${API_BASE_URL}/profile/photo?slot=${slot}`, {
