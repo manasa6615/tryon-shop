@@ -15,6 +15,7 @@ from sqlalchemy import (
     JSON,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+from sqlalchemy.pool import NullPool
 
 # -----------------------------------------------------------------------------
 # 1. Environment & Configuration
@@ -24,15 +25,59 @@ BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./shop.db")
 
-# For SQLite, check_same_thread=False allows FastAPI to interact across threads
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+def normalize_database_url(url: str) -> str:
+    """Ensure Postgres URLs use the psycopg v3 SQLAlchemy dialect."""
+    cleaned = (url or "").strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql+psycopg://" + cleaned[len("postgres://") :]
+    if cleaned.startswith("postgresql://"):
+        return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
+    return cleaned
+
+
+def get_migration_database_url() -> str:
+    """
+    Return the direct (non-pooled) database URL for Alembic migrations when
+    available (DIRECT_URL / DATABASE_URL_UNPOOLED / POSTGRES_URL_NON_POOLING),
+    falling back to DATABASE_URL or local SQLite.
+    """
+    raw = (
+        os.getenv("DIRECT_URL")
+        or os.getenv("DATABASE_URL_UNPOOLED")
+        or os.getenv("POSTGRES_URL_NON_POOLING")
+        or os.getenv("DATABASE_URL")
+        or "sqlite:///./shop.db"
+    )
+    return normalize_database_url(raw)
+
+
+DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", "sqlite:///./shop.db"))
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 # -----------------------------------------------------------------------------
 # 2. SQLAlchemy Engine & Session
 # -----------------------------------------------------------------------------
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
+if IS_SQLITE:
+    # check_same_thread=False allows FastAPI to interact across threads in SQLite
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+elif "-pooler" in DATABASE_URL or os.getenv("VERCEL"):
+    # Serverless / Neon PgBouncer pooled URL: let Neon's pooler manage connections
+    engine = create_engine(
+        DATABASE_URL,
+        poolclass=NullPool,
+        connect_args={"connect_timeout": 10},
+    )
+else:
+    # Direct Postgres connection: test stale connections after Neon scale-to-zero
+    engine = create_engine(
+        DATABASE_URL,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=5,
+        connect_args={"connect_timeout": 10},
+    )
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 # Base class for all database models

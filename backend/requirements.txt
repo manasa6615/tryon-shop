@@ -6,6 +6,8 @@ email-validator
 httpx
 gradio_client
 sqlalchemy
+psycopg[binary]
+alembic
 python-jose[cryptography]
 bcrypt
 Pillow

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 # Import database initialization, dependencies, and routers
-from db import init_db, get_db
+from db import IS_SQLITE, init_db, get_db
 import auth
 import products
 import profile
@@ -34,14 +34,14 @@ async def lifespan(app: FastAPI):
     if not jwt_secret or not jwt_secret.strip():
         raise RuntimeError("FATAL: Refusing to start because JWT_SECRET is missing from backend/.env")
 
-    # 2. Initialize SQLite database tables defined in db.py
-    init_db()
-    print("[INFO] Database initialized successfully (tables created if not present).")
+    # 2. Initialize local SQLite tables & seed sample products if empty
+    #    (Postgres deployments are managed via Alembic migrations and seed.py)
+    if IS_SQLITE:
+        init_db()
+        print("[INFO] SQLite database initialized successfully (tables created if not present).")
+        seed_products()
     print(f"[INFO] Uploads directory ready at: {UPLOADS_DIR}")
     print(f"[INFO] Results directory ready at: {RESULTS_DIR}")
-
-    # 3. Seed sample real products if table is currently empty
-    seed_products()
 
     yield
     # Shutdown actions (if any) can be placed here
