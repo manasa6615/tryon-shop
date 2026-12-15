@@ -55,6 +55,7 @@ app = FastAPI(
     title="TryOn Shop API",
     description="Virtual Try-On E-Commerce API powered by FastAPI & Hugging Face",
     version="1.0.0",
+    root_path="/api",
     lifespan=lifespan,
 )
 
@@ -63,10 +64,16 @@ app = FastAPI(
 # -----------------------------------------------------------------------------
 # Allows the Next.js frontend (running at http://localhost:3000) to communicate
 # with this FastAPI backend without browser CORS blocking.
-origins = [
+local_origins = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 ]
+configured_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("FRONTEND_ORIGINS", "").split(",")
+    if origin.strip()
+]
+origins = list(dict.fromkeys([*local_origins, *configured_origins]))
 
 app.add_middleware(
     CORSMiddleware,

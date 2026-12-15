@@ -2,6 +2,8 @@ fastapi
 uvicorn[standard]
 python-multipart
 python-dotenv
+email-validator
+httpx
 gradio_client
 sqlalchemy
 python-jose[cryptography]

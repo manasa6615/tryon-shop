@@ -1,9 +1,11 @@
 # Environment variables and secrets
 .env
 *.env
+*.env.*
 backend/.env
 backend/*.env
 frontend/.env*
+!backend/.env.example
 !frontend/.env.local.example
 
 # Python

@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+import httpx
+
 # Module-level logger.  FastAPI / uvicorn will capture this via the root logger.
 # We NEVER log HF_TOKEN or other secrets here.
 logger = logging.getLogger("tryon")
@@ -119,7 +121,18 @@ def run_tryon_inference(
 
         # Initialize Gradio client targeting IDM-VTON space with token
         # gradio_client 2.x uses `token=` (not `hf_token=`)
-        client = Client("yisol/IDM-VTON", token=HF_TOKEN)
+        client = Client(
+            "yisol/IDM-VTON",
+            token=HF_TOKEN,
+            httpx_kwargs={
+                "timeout": httpx.Timeout(
+                    connect=30.0,
+                    read=None,
+                    write=300.0,
+                    pool=30.0,
+                )
+            },
+        )
 
         # Call predict with required IDM-VTON parameters.
         # denoise_steps minimum accepted by the Space is 20; use 30 (the Space default).

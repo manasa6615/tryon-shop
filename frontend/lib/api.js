@@ -2,14 +2,15 @@
  * lib/api.js - Lightweight Fetch Wrapper for FastAPI Backend
  *
  * Handles:
- * 1. Base URL configuration (NEXT_PUBLIC_API_URL or fallback http://localhost:8000)
+ * 1. Base URL configuration (NEXT_PUBLIC_API_URL or same-origin /api)
  * 2. Automatic JWT Authorization Bearer header injection from localStorage
  * 3. 401 Unauthorized interception: cleans up auth state and redirects to /login
  * 4. Automatic JSON and FormData handling with student-friendly error messages
  */
 
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL ||
+  "/api";
 
 export const TOKEN_KEY = "tryon_token";
 export const USER_KEY = "tryon_user";
