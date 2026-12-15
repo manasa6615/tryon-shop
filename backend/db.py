@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from sqlalchemy import (
     create_engine,
     Column,
+    Index,
     Integer,
     String,
     Float,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     JSON,
+    text,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 from sqlalchemy.pool import NullPool
@@ -150,7 +152,7 @@ class Product(Base):
 class TryonJob(Base):
     """
     Tracks virtual try-on inference requests.
-    Status lifecycle: pending -> running -> done | failed
+    Status lifecycle: queued -> running -> done | failed
     """
     __tablename__ = "tryon_jobs"
 
@@ -163,8 +165,8 @@ class TryonJob(Base):
     # Garment image path or URL used as input
     garment_file = Column(String(500), nullable=False)
 
-    # Status: 'pending', 'running', 'done', 'failed'
-    status = Column(String(50), default="pending", nullable=False)
+    # Status: 'queued', 'running', 'done', 'failed'
+    status = Column(String(50), default="queued", nullable=False)
     # Resulting generated image path or URL
     result_file = Column(String(500), nullable=True)
     # Friendly error message shown to the user when the job fails
@@ -174,10 +176,22 @@ class TryonJob(Base):
     debug_error = Column(Text, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
 
     # Relationships
     user = relationship("User", back_populates="tryon_jobs")
     product = relationship("Product", back_populates="tryon_jobs")
+
+    __table_args__ = (
+        Index(
+            "ix_tryon_jobs_one_active_per_user",
+            "user_id",
+            unique=True,
+            sqlite_where=text("status IN ('queued', 'running', 'pending')"),
+            postgresql_where=text("status IN ('queued', 'running', 'pending')"),
+        ),
+    )
 
 
 class CartItem(Base):

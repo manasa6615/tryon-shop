@@ -1,10 +1,11 @@
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 import io
 import logging
 import os
 import tempfile
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -17,7 +18,6 @@ logger = logging.getLogger("tryon")
 from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     Depends,
     HTTPException,
     Request,
@@ -25,7 +25,9 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 # Import database models, dependencies, authentication, and storage
 from auth import get_current_user
@@ -56,6 +58,11 @@ ALLOWED_GARMENT_MIME_TYPES = {
     "image/webp": ".webp",
 }
 
+# Inference & stale-job timeouts (chosen below Vercel Hobby's 300s maxDuration)
+TRYON_INFERENCE_TIMEOUT_SECONDS = 240
+TRYON_STALE_TIMEOUT_SECONDS = 270
+ACTIVE_JOB_STATUSES = ("queued", "running", "pending")
+
 router = APIRouter(prefix="/tryon", tags=["Virtual Try-On"])
 
 
@@ -67,8 +74,13 @@ class TryonJobResponse(BaseModel):
     status: str
     message: str
     cached: bool = False
+    duplicate: bool = False
     result_url: Optional[str] = None
+    error: Optional[str] = None
+    debug_error: Optional[str] = None
     created_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -87,6 +99,8 @@ class TryonStatusResponse(BaseModel):
     # Short technical reason for developers/debugging (never shown to users in the UI)
     debug_error: Optional[str] = None
     created_at: datetime
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -108,6 +122,71 @@ def _cleanup_temp_output(output_filepath: Optional[str]) -> None:
         pass
 
 
+def classify_hf_error(exc: Exception) -> tuple[str, str]:
+    """
+    Map Hugging Face / Gradio / timeout exceptions to clear user-facing messages
+    plus a capped 200-char debug summary (never embedding HF_TOKEN).
+    """
+    error_str = str(exc)
+    lower = error_str.lower()
+
+    if isinstance(exc, (TimeoutError, FuturesTimeoutError, httpx.TimeoutException)) or "timed out" in lower or "timeout" in lower:
+        friendly_msg = (
+            "The virtual try-on timed out after waiting over 4 minutes. "
+            "The AI fitting server may be busy — please try again."
+        )
+    elif any(kw in lower for kw in ("zerogpu", "quota", "429", "too many requests", "rate limit", "exceeded")):
+        friendly_msg = (
+            "The AI fitting room has hit its temporary GPU quota limit. "
+            "Please wait a minute and try again."
+        )
+    elif any(kw in lower for kw in ("sleeping", "paused", "building", "starting", "loading", "503", "502", "connect", "unavailable")):
+        friendly_msg = (
+            "The AI fitting room server is currently waking up or temporarily unavailable. "
+            "Please wait 30–60 seconds and try again."
+        )
+    elif any(kw in lower for kw in ("queue", "busy", "full")):
+        friendly_msg = (
+            "The AI trial room queue is currently full with high demand. "
+            "Please try again in a few moments."
+        )
+    else:
+        friendly_msg = "The AI try-on service is temporarily unavailable or busy. Please try again shortly."
+
+    exc_type = type(exc).__name__
+    technical_reason = f"{exc_type}: {error_str[:200]}"
+    return friendly_msg, technical_reason
+
+
+def expire_job_if_stale(job: TryonJob, db: Session) -> bool:
+    """
+    If an active job has been stuck beyond TRYON_STALE_TIMEOUT_SECONDS, mark it
+    failed so the user sees a clear failure message and can retry.
+    Returns True if the job was expired.
+    """
+    if job.status not in ACTIVE_JOB_STATUSES:
+        return False
+
+    ref_time = job.started_at or job.created_at
+    if not ref_time:
+        return False
+
+    age_seconds = (datetime.utcnow() - ref_time).total_seconds()
+    if age_seconds <= TRYON_STALE_TIMEOUT_SECONDS:
+        return False
+
+    job.status = "failed"
+    job.completed_at = datetime.utcnow()
+    job.error = (
+        "The virtual try-on took too long and timed out. "
+        "Please retry in a moment."
+    )
+    job.debug_error = f"StaleJobTimeout: exceeded {TRYON_STALE_TIMEOUT_SECONDS}s ({int(age_seconds)}s)"
+    db.commit()
+    db.refresh(job)
+    return True
+
+
 def run_tryon_inference(
     job_id: int,
     user_id: int,
@@ -117,14 +196,14 @@ def run_tryon_inference(
     garment_static_path: Optional[str] = None,
 ):
     """
-    Background worker executed after FastAPI returns the job_id.
-    Connects to Hugging Face Space 'yisol/IDM-VTON' using gradio_client.
+    Synchronous inference worker executed inside the open request (via threadpool)
+    using gradio_client.submit() with an explicit TRYON_INFERENCE_TIMEOUT_SECONDS bound.
     Materializes private blobs in /tmp when running in Blob mode and cleans them up.
-    Updates the database row to 'done' or 'failed'.
+    Updates the database row to 'done' or 'failed' with timestamps.
     """
-    # Create an independent database session for background task
     db = SessionLocal()
     output_filepath = None
+    hf_job = None
     try:
         job = db.query(TryonJob).filter(TryonJob.id == job_id).first()
         if not job:
@@ -132,28 +211,29 @@ def run_tryon_inference(
 
         # Mark job as running
         job.status = "running"
+        job.started_at = datetime.utcnow()
         db.commit()
 
         # Check for HF_TOKEN
-        if not HF_TOKEN or not HF_TOKEN.strip():
+        token = os.getenv("HF_TOKEN") or HF_TOKEN
+        if not token or not token.strip():
             job.status = "failed"
-            job.error = "Hugging Face access token (HF_TOKEN) is not configured in backend/.env."
+            job.completed_at = datetime.utcnow()
+            job.error = "Hugging Face access token (HF_TOKEN) is not configured."
+            job.debug_error = "ConfigurationError: HF_TOKEN missing"
             db.commit()
             return
 
-        # Dynamically import gradio_client Client and handle_file
         from gradio_client import Client, handle_file
 
-        # Initialize Gradio client targeting IDM-VTON space with token
-        # gradio_client 2.x uses `token=` (not `hf_token=`)
         client = Client(
             "yisol/IDM-VTON",
-            token=HF_TOKEN,
+            token=token,
             httpx_kwargs={
                 "timeout": httpx.Timeout(
                     connect=30.0,
-                    read=None,
-                    write=300.0,
+                    read=float(TRYON_INFERENCE_TIMEOUT_SECONDS),
+                    write=120.0,
                     pool=30.0,
                 )
             },
@@ -163,7 +243,7 @@ def run_tryon_inference(
         with materialize_for_processing("uploads", person_storage_key) as person_image_path:
             if garment_storage_key:
                 with materialize_for_processing("garments", garment_storage_key) as garment_image_path:
-                    result = client.predict(
+                    hf_job = client.submit(
                         dict={
                             "background": handle_file(person_image_path),
                             "layers": [],
@@ -177,8 +257,9 @@ def run_tryon_inference(
                         seed=42,
                         api_name="/tryon",
                     )
+                    result = hf_job.result(timeout=TRYON_INFERENCE_TIMEOUT_SECONDS)
             else:
-                result = client.predict(
+                hf_job = client.submit(
                     dict={
                         "background": handle_file(person_image_path),
                         "layers": [],
@@ -192,6 +273,7 @@ def run_tryon_inference(
                     seed=42,
                     api_name="/tryon",
                 )
+                result = hf_job.result(timeout=TRYON_INFERENCE_TIMEOUT_SECONDS)
 
         # Result handling: gradio_client returns a file path or a tuple/list of paths
         if isinstance(result, (tuple, list)) and len(result) > 0:
@@ -215,36 +297,29 @@ def run_tryon_inference(
         job.status = "done"
         job.result_file = result_filename
         job.error = None
+        job.debug_error = None
+        job.completed_at = datetime.utcnow()
         db.commit()
 
     except Exception as exc:
-        # ── Full traceback to the terminal (uvicorn log) so developers can debug ──
-        # logging.exception() includes the complete stack trace automatically.
-        # HF_TOKEN is NEVER referenced or formatted into this message.
+        if hf_job is not None:
+            try:
+                hf_job.cancel()
+            except Exception:
+                pass
+
         logger.exception(
             "Try-on job %d failed with %s", job_id, type(exc).__name__
         )
 
-        # ── Friendly message for the end-user ──
-        error_str = str(exc)
-        if "quota" in error_str.lower() or "busy" in error_str.lower() or "queue" in error_str.lower():
-            friendly_msg = "The AI trial room is currently busy with high demand. Please try again in a few moments."
-        else:
-            friendly_msg = "The AI try-on service is temporarily unavailable or busy. Please try again shortly."
-
-        # ── Short technical reason stored for debugging via debug_error ──
-        # Format: "ExceptionType: first 200 chars of message"
-        # Deliberately capped at 200 chars so secrets cannot leak through a
-        # very long error message that might embed tokens.
-        exc_type = type(exc).__name__
-        exc_excerpt = error_str[:200]
-        technical_reason = f"{exc_type}: {exc_excerpt}"
+        friendly_msg, technical_reason = classify_hf_error(exc)
 
         job = db.query(TryonJob).filter(TryonJob.id == job_id).first()
         if job:
             job.status = "failed"
-            job.error = friendly_msg        # shown to the user in the UI
-            job.debug_error = technical_reason  # visible in GET /tryon/{id} as debug_error
+            job.completed_at = datetime.utcnow()
+            job.error = friendly_msg
+            job.debug_error = technical_reason
             db.commit()
     finally:
         _cleanup_temp_output(output_filepath)
@@ -257,15 +332,16 @@ def run_tryon_inference(
 @router.post("", response_model=TryonJobResponse)
 async def create_tryon_job(
     request: Request,
-    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
-    Submits a virtual try-on job.
-    - Uses the logged-in user's private body photo (photo_1).
-    - Checks cache: if the same user, product, and photo_1 has a completed job, returns it directly.
-    - Otherwise creates a pending job and queues execution via FastAPI BackgroundTasks.
+    Executes a virtual try-on job synchronously inside the open request
+    (compatible with Vercel Hobby Fluid Compute maxDuration=300 without relying
+    on BackgroundTasks surviving after response).
+    - Checks result cache first.
+    - Prevents duplicate work by returning any non-stale active job for the user.
+    - Stores queued -> running -> done | failed state and timestamps in DB.
     """
     # 1. Validate that the user has photo_1 uploaded
     if not current_user.photo_1:
@@ -436,20 +512,73 @@ async def create_tryon_job(
         garment_identifier = temp_garment_name
         garment_description = "Custom uploaded garment"
 
-    # 4. Create new TryonJob row in database
+    # 3b. Prevent duplicate active work: one active job per user
+    active_jobs = (
+        db.query(TryonJob)
+        .filter(
+            TryonJob.user_id == current_user.id,
+            TryonJob.status.in_(ACTIVE_JOB_STATUSES),
+        )
+        .order_by(TryonJob.id.desc())
+        .all()
+    )
+    for active_job in active_jobs:
+        if not expire_job_if_stale(active_job, db):
+            return TryonJobResponse(
+                job_id=active_job.id,
+                status=active_job.status,
+                message="A virtual try-on job is already in progress.",
+                cached=False,
+                duplicate=True,
+                result_url=f"/tryon/{active_job.id}/image",
+                created_at=active_job.created_at,
+                started_at=active_job.started_at,
+                completed_at=active_job.completed_at,
+            )
+
+    # 4. Create new TryonJob row in database (status = 'queued')
+    #    Guarded by partial unique index ix_tryon_jobs_one_active_per_user
     new_job = TryonJob(
         user_id=current_user.id,
         product_id=product.id if product else None,
         photo_name=current_user.photo_1,
         garment_file=garment_identifier,
-        status="pending",
+        status="queued",
     )
     db.add(new_job)
-    db.commit()
-    db.refresh(new_job)
+    try:
+        db.commit()
+        db.refresh(new_job)
+    except IntegrityError:
+        db.rollback()
+        existing = (
+            db.query(TryonJob)
+            .filter(
+                TryonJob.user_id == current_user.id,
+                TryonJob.status.in_(ACTIVE_JOB_STATUSES),
+            )
+            .order_by(TryonJob.id.desc())
+            .first()
+        )
+        if existing and not expire_job_if_stale(existing, db):
+            return TryonJobResponse(
+                job_id=existing.id,
+                status=existing.status,
+                message="A virtual try-on job is already in progress.",
+                cached=False,
+                duplicate=True,
+                result_url=f"/tryon/{existing.id}/image",
+                created_at=existing.created_at,
+                started_at=existing.started_at,
+                completed_at=existing.completed_at,
+            )
+        # Existing job was stale and just expired; retry inserting once
+        db.add(new_job)
+        db.commit()
+        db.refresh(new_job)
 
-    # 5. Dispatch background task
-    background_tasks.add_task(
+    # 5. Execute inference inside the open request on a worker thread (no BackgroundTasks)
+    await run_in_threadpool(
         run_tryon_inference,
         job_id=new_job.id,
         user_id=current_user.id,
@@ -459,14 +588,45 @@ async def create_tryon_job(
         garment_static_path=garment_static_path,
     )
 
+    db.refresh(new_job)
     return TryonJobResponse(
         job_id=new_job.id,
-        status="pending",
-        message="Virtual try-on job has been queued and is processing in the background.",
+        status=new_job.status,
+        message=(
+            "Virtual try-on completed successfully."
+            if new_job.status == "done"
+            else (new_job.error or "Virtual try-on failed.")
+        ),
         cached=False,
-        result_url=f"/tryon/{new_job.id}/image",
+        duplicate=False,
+        result_url=f"/tryon/{new_job.id}/image" if new_job.status == "done" else None,
+        error=new_job.error,
+        debug_error=new_job.debug_error,
         created_at=new_job.created_at,
+        started_at=new_job.started_at,
+        completed_at=new_job.completed_at,
     )
+
+
+@router.get("/latest", response_model=Optional[TryonStatusResponse])
+def get_latest_tryon_job(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Return the authenticated user's most recent try-on job (DB-only, 0 Blob calls).
+    Automatically expires stale active jobs past TRYON_STALE_TIMEOUT_SECONDS.
+    """
+    job = (
+        db.query(TryonJob)
+        .filter(TryonJob.user_id == current_user.id)
+        .order_by(TryonJob.id.desc())
+        .first()
+    )
+    if not job:
+        return None
+    expire_job_if_stale(job, db)
+    return job
 
 
 @router.get("/{job_id}", response_model=TryonStatusResponse)
@@ -476,7 +636,8 @@ def get_tryon_status(
     db: Session = Depends(get_db),
 ):
     """
-    Check the status of a try-on job (pending | running | done | failed).
+    Check the status of a try-on job (queued | running | done | failed).
+    Reads strictly from DB (0 Blob calls) and expires stale jobs past timeout.
     Owner only.
     """
     job = db.query(TryonJob).filter(TryonJob.id == job_id).first()
@@ -493,6 +654,7 @@ def get_tryon_status(
             detail="Access forbidden: you do not own this try-on job.",
         )
 
+    expire_job_if_stale(job, db)
     return job
 
 
@@ -520,7 +682,7 @@ def get_tryon_result_image(
             detail="Access forbidden: you do not own this try-on result.",
         )
 
-    if job.status == "pending" or job.status == "running":
+    if job.status in ACTIVE_JOB_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Try-on job is still {job.status}. Please wait for it to complete.",

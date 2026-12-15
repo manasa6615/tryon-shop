@@ -42,8 +42,10 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
   const [customGarmentPreview, setCustomGarmentPreview] = useState(null);
   const customGarmentInputRef = useRef(null);
 
-  // Polling timer reference
+  // Polling timer & per-attempt job tracking refs (prevents stale previous-job results)
   const pollTimerRef = useRef(null);
+  const activeJobIdRef = useRef(null);
+  const previousJobIdRef = useRef(null);
 
   // Clean up timers and custom garment preview URL on unmount
   useEffect(() => {
@@ -131,21 +133,47 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
         const statusData = await api.get(`/tryon/${id}`);
         if (statusData.status === "done") {
           clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
           await fetchResultBlob(id);
         } else if (statusData.status === "failed") {
           clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
           setErrorMessage(
             statusData.error ||
               "The AI trial room is currently busy with high demand. Please try again shortly."
           );
-          // Capture technical reason for dev-mode display
           if (statusData.debug_error) {
             setDebugError(statusData.debug_error);
           }
           setJobState("failed");
+        } else if (statusData.status === "queued" || statusData.status === "running") {
+          setJobState(statusData.status);
         }
       } catch (err) {
         console.warn("Polling error:", err);
+      }
+    }, 3000);
+  };
+
+  // Start lightweight DB-only status polling while POST /tryon stays open
+  const startLatestPolling = (previousId) => {
+    if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+
+    pollTimerRef.current = setInterval(async () => {
+      try {
+        const latest = await api.get("/tryon/latest");
+        if (!latest) return;
+        const isNewJob = latest.id !== previousId;
+        const isActiveJob = latest.status === "queued" || latest.status === "running";
+        if (!isNewJob && !isActiveJob) return;
+
+        activeJobIdRef.current = latest.id;
+        setJobId(latest.id);
+        if (isActiveJob) {
+          setJobState(latest.status);
+        }
+      } catch (err) {
+        console.warn("Latest job poll error:", err);
       }
     }, 3000);
   };
@@ -172,14 +200,20 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
     setCustomGarmentPreview(null);
   };
 
-  // Generate Try-On Handler
+  // Generate Try-On Handler (Design A: open request up to Hobby 300s + DB poll fallback)
   const handleGenerate = async () => {
     if (!product?.id && !customGarmentFile) return;
 
-    setJobState("running");
+    const prevId = activeJobIdRef.current ?? previousJobIdRef.current;
+    previousJobIdRef.current = prevId;
+    activeJobIdRef.current = null;
+
+    setJobId(null);
+    setJobState("queued");
     setErrorMessage("");
     setDebugError("");
     setResultImageBlob(null);
+    startLatestPolling(prevId);
 
     try {
       let data;
@@ -190,16 +224,62 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
       } else {
         data = await api.post("/tryon", { product_id: product.id });
       }
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      activeJobIdRef.current = data.job_id;
+      previousJobIdRef.current = data.job_id;
       setJobId(data.job_id);
 
-      // If already cached and done, fetch image immediately!
       if (data.status === "done") {
         await fetchResultBlob(data.job_id);
+      } else if (data.status === "failed") {
+        setErrorMessage(
+          data.error ||
+            "The AI trial room is currently busy with high demand. Please try again shortly."
+        );
+        if (data.debug_error) {
+          setDebugError(data.debug_error);
+        }
+        setJobState("failed");
       } else {
-        // Otherwise start polling every 3 seconds
+        // Active job already running (e.g. duplicate guard) -> poll specific job_id
+        setJobState(data.status === "queued" ? "queued" : "running");
         startPolling(data.job_id);
       }
     } catch (err) {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      // If POST connection dropped mid-flight, check DB via /tryon/latest for THIS attempt's job
+      try {
+        const currentAttemptJobId = activeJobIdRef.current;
+        const latest = await api.get("/tryon/latest");
+        const belongsToThisClick =
+          latest &&
+          (latest.id === currentAttemptJobId ||
+            (latest.id !== prevId && (latest.status === "queued" || latest.status === "running" || latest.status === "done")));
+
+        if (belongsToThisClick && (latest.status === "queued" || latest.status === "running")) {
+          activeJobIdRef.current = latest.id;
+          previousJobIdRef.current = latest.id;
+          setJobId(latest.id);
+          setJobState(latest.status);
+          startPolling(latest.id);
+          return;
+        }
+        if (belongsToThisClick && latest.status === "done") {
+          activeJobIdRef.current = latest.id;
+          previousJobIdRef.current = latest.id;
+          setJobId(latest.id);
+          await fetchResultBlob(latest.id);
+          return;
+        }
+      } catch {
+        // Fall through to showing error
+      }
       setErrorMessage(
         err.message || "Failed to initiate try-on job. Please try again."
       );
@@ -305,17 +385,17 @@ function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
                 Go to Profile &amp; Upload Photo →
               </Link>
             </div>
-          ) : jobState === "running" ? (
-            /* CASE 3: INFERENCE RUNNING */
+          ) : jobState === "queued" || jobState === "running" ? (
+            /* CASE 3: INFERENCE QUEUED OR RUNNING */
             <div className="py-12 text-center max-w-md mx-auto space-y-4">
               <div className="w-16 h-16 rounded-full bg-stone-900 text-amber-400 flex items-center justify-center mx-auto text-2xl font-bold animate-pulse">
                 ✦
               </div>
               <h4 className="text-lg font-bold text-stone-900">
-                Generating your virtual try-on...
+                {jobState === "queued" ? "Queued in AI Fitting Room..." : "Generating your virtual try-on..."}
               </h4>
               <p className="text-xs sm:text-sm text-stone-500 leading-relaxed">
-                Generating, this can take up to a minute. Our AI model is accurately warping and blending the garment onto your posture.
+                Generating, this can take up to a minute (or up to 4 minutes under heavy AI queue demand). Our AI model is warping and blending the garment onto your posture.
               </p>
               <div className="w-full bg-stone-100 rounded-full h-2 overflow-hidden mt-6">
                 <div className="bg-stone-900 h-2 rounded-full animate-indeterminate" />
