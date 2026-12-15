@@ -5,7 +5,7 @@ import { useAuth } from "@/context/AuthContext";
 import { api } from "@/lib/api";
 
 const CartContext = createContext({
-  cart: { items: [], total_items: 0, subtotal: 0 },
+  cart: { items: [], total_items: 0, subtotal: 0, tax_amount: 0, total: 0 },
   loading: false,
   refreshCart: () => {},
   addToCart: async () => {},
@@ -16,12 +16,12 @@ const CartContext = createContext({
 
 export function CartProvider({ children }) {
   const { isAuthenticated } = useAuth();
-  const [cart, setCart] = useState({ items: [], total_items: 0, subtotal: 0 });
+  const [cart, setCart] = useState({ items: [], total_items: 0, subtotal: 0, tax_amount: 0, total: 0 });
   const [loading, setLoading] = useState(false);
 
   const refreshCart = useCallback(async () => {
     if (!isAuthenticated) {
-      setCart({ items: [], total_items: 0, subtotal: 0 });
+      setCart({ items: [], total_items: 0, subtotal: 0, tax_amount: 0, total: 0 });
       return;
     }
     setLoading(true);
@@ -36,7 +36,16 @@ export function CartProvider({ children }) {
   }, [isAuthenticated]);
 
   useEffect(() => {
-    refreshCart();
+    let active = true;
+
+    Promise.resolve().then(() => {
+      if (!active) return;
+      refreshCart();
+    });
+
+    return () => {
+      active = false;
+    };
   }, [refreshCart]);
 
   const addToCart = async (productId, size, quantity = 1) => {
@@ -63,7 +72,7 @@ export function CartProvider({ children }) {
 
   const clearCart = async () => {
     await api.delete("/cart");
-    setCart({ items: [], total_items: 0, subtotal: 0 });
+    setCart({ items: [], total_items: 0, subtotal: 0, tax_amount: 0, total: 0 });
   };
 
   return (

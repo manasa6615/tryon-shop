@@ -7,12 +7,24 @@ import { useCart } from "@/context/CartContext";
 import { api, getToken, API_BASE_URL } from "@/lib/api";
 
 export default function TryOnModal({ isOpen, onClose, product, selectedSize = "M" }) {
-  const { user, isAuthenticated } = useAuth();
+  if (!isOpen) return null;
+
+  return (
+    <TryOnModalContent
+      onClose={onClose}
+      product={product}
+      selectedSize={selectedSize}
+    />
+  );
+}
+
+function TryOnModalContent({ onClose, product, selectedSize = "M" }) {
+  const { isAuthenticated } = useAuth();
   const { addToCart } = useCart();
 
   // User photo state
   const [hasPhoto, setHasPhoto] = useState(false);
-  const [checkingPhoto, setCheckingPhoto] = useState(true);
+  const [checkingPhoto, setCheckingPhoto] = useState(isAuthenticated);
   const [userPhotoBlob, setUserPhotoBlob] = useState(null);
 
   // Try-on job state: 'idle' | 'running' | 'done' | 'failed'
@@ -27,35 +39,25 @@ export default function TryOnModal({ isOpen, onClose, product, selectedSize = "M
   // Polling timer reference
   const pollTimerRef = useRef(null);
 
-  // Clean up timers and blob URLs on close/unmount
+  // Clean up timers on unmount
   useEffect(() => {
     return () => {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
     };
   }, []);
 
-  // Check user profile & load photo_1 blob URL when modal opens
+  // Load user profile & photo_1 blob URL while modal is mounted
   useEffect(() => {
-    if (!isOpen) {
-      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
-      return;
-    }
+    if (!isAuthenticated) return;
 
-    setJobState("idle");
-    setErrorMessage("");
-    setDebugError("");
-    setAddedToCartSuccess(false);
+    let active = true;
+    let objectUrl = null;
 
     async function checkUserPhoto() {
-      if (!isAuthenticated) {
-        setCheckingPhoto(false);
-        setHasPhoto(false);
-        return;
-      }
-
-      setCheckingPhoto(true);
       try {
         const profile = await api.get("/profile");
+        if (!active) return;
+
         if (profile?.photo_1) {
           setHasPhoto(true);
           // Load private photo_1 as a blob URL
@@ -63,23 +65,29 @@ export default function TryOnModal({ isOpen, onClose, product, selectedSize = "M
           const res = await fetch(`${API_BASE_URL}/profile/photo/1`, {
             headers: { Authorization: `Bearer ${token}` },
           });
-          if (res.ok) {
+          if (res.ok && active) {
             const blob = await res.blob();
-            setUserPhotoBlob(URL.createObjectURL(blob));
+            objectUrl = URL.createObjectURL(blob);
+            setUserPhotoBlob(objectUrl);
           }
         } else {
           setHasPhoto(false);
         }
       } catch (err) {
         console.warn("Could not verify user photo:", err);
-        setHasPhoto(false);
+        if (active) setHasPhoto(false);
       } finally {
-        setCheckingPhoto(false);
+        if (active) setCheckingPhoto(false);
       }
     }
 
     checkUserPhoto();
-  }, [isOpen, isAuthenticated]);
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [isAuthenticated]);
 
   // Fetch generated result image as blob URL
   const fetchResultBlob = async (id) => {
@@ -168,8 +176,6 @@ export default function TryOnModal({ isOpen, onClose, product, selectedSize = "M
       alert(err.message || "Could not add to shopping bag.");
     }
   };
-
-  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-stone-950/80 backdrop-blur-md animate-in fade-in duration-150">

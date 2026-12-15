@@ -41,21 +41,35 @@ function ProductDetailContent() {
         setProduct(data);
         let initialSize = data.sizes && data.sizes.length > 0 ? data.sizes[0] : "";
 
-        // If authenticated, fetch personalized size recommendation
+        // If authenticated, fetch personalized size recommendation and wishlist status
         if (isAuthenticated) {
-          try {
-            setLoadingRec(true);
-            const recData = await api.get(`/products/${productId}/recommended-size`);
+          setLoadingRec(true);
+          const [recResult, wishlistResult] = await Promise.allSettled([
+            api.get(`/products/${productId}/recommended-size`),
+            api.get("/wishlist"),
+          ]);
+
+          if (recResult.status === "fulfilled") {
+            const recData = recResult.value;
             setRecommendation(recData);
             if (recData?.recommended_size) {
               // Pre-select the recommended size!
               initialSize = recData.recommended_size;
             }
-          } catch (recErr) {
-            console.warn("Could not load size recommendation:", recErr);
-          } finally {
-            setLoadingRec(false);
+          } else {
+            console.warn("Could not load size recommendation:", recResult.reason);
           }
+
+          if (wishlistResult.status === "fulfilled" && Array.isArray(wishlistResult.value)) {
+            const pidNum = Number(productId);
+            setInWishlist(wishlistResult.value.some((item) => Number(item.product_id) === pidNum));
+          } else if (wishlistResult.status === "rejected") {
+            console.warn("Could not load wishlist status:", wishlistResult.reason);
+          }
+
+          setLoadingRec(false);
+        } else {
+          setInWishlist(false);
         }
 
         setSelectedSize(initialSize);

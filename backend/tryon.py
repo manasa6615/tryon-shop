@@ -366,7 +366,7 @@ async def create_tryon_job(
     # 4. Create new TryonJob row in database
     new_job = TryonJob(
         user_id=current_user.id,
-        product_id=product.id if product else 0,
+        product_id=product.id if product else None,
         photo_name=current_user.photo_1,
         garment_file=garment_identifier,
         status="pending",

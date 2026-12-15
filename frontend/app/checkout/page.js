@@ -40,8 +40,8 @@ export default function CheckoutPage() {
   const items = cart?.items || [];
   const subtotal = cart?.subtotal || 0;
   const shipping = 0;
-  const tax = Number(Math.round(subtotal * 0.08 + "e2") + "e-2");
-  const total = Number(Math.round(subtotal + shipping + tax + "e2") + "e-2");
+  const tax = cart?.tax_amount ?? Number(Math.round(subtotal * 0.08 + "e2") + "e-2");
+  const total = cart?.total ?? Number(Math.round(subtotal + shipping + tax + "e2") + "e-2");
 
   const handleSubmitOrder = async (e) => {
     e.preventDefault();

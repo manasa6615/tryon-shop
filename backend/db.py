@@ -111,7 +111,7 @@ class TryonJob(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
 
     # The user photo chosen for this try-on run (e.g. 'photo_1' or specific filename)
     photo_name = Column(String(255), nullable=False)

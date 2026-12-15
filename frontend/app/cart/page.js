@@ -34,8 +34,8 @@ export default function CartPage() {
   const items = cart?.items || [];
   const subtotal = cart?.subtotal || 0;
   const shipping = 0; // Complimentary shipping
-  const estimatedTax = round(subtotal * 0.08, 2); // 8% tax
-  const total = round(subtotal + shipping + estimatedTax, 2);
+  const estimatedTax = cart?.tax_amount ?? round(subtotal * 0.08, 2); // 8% tax
+  const total = cart?.total ?? round(subtotal + shipping + estimatedTax, 2);
 
   function round(num, decimals) {
     return Number(Math.round(num + "e" + decimals) + "e-" + decimals);

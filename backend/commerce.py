@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -6,6 +7,21 @@ from sqlalchemy.orm import Session
 
 from auth import get_current_user
 from db import CartItem, Order, OrderItem, Product, User, WishlistItem, get_db
+
+TAX_RATE = Decimal("0.08")
+
+
+def round_currency(value: float | Decimal) -> float:
+    """Round currency values to 2 decimal places using standard half-up rounding."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def calculate_order_totals(subtotal: float | Decimal) -> tuple[float, float, float]:
+    """Compute (subtotal, tax_amount, total_amount) consistently across cart and checkout."""
+    sub = round_currency(subtotal)
+    tax = round_currency(Decimal(str(sub)) * TAX_RATE)
+    total = round_currency(Decimal(str(sub)) + Decimal(str(tax)))
+    return sub, tax, total
 
 # -----------------------------------------------------------------------------
 # Routers Setup
@@ -46,6 +62,8 @@ class CartSummaryResponse(BaseModel):
     items: List[CartItemResponse]
     total_items: int
     subtotal: float
+    tax_amount: float = 0.0
+    total: float = 0.0
 
 
 class ShippingAddressRequest(BaseModel):
@@ -73,6 +91,8 @@ class OrderItemResponse(BaseModel):
 
 class OrderResponse(BaseModel):
     id: int
+    subtotal: float = 0.0
+    tax_amount: float = 0.0
     total_amount: float
     status: str
     shipping_address: Dict[str, Any]
@@ -125,10 +145,14 @@ def get_cart(
             )
         )
 
+    sub, tax_amount, total = calculate_order_totals(subtotal)
+
     return CartSummaryResponse(
         items=items_response,
         total_items=total_items,
-        subtotal=round(subtotal, 2),
+        subtotal=sub,
+        tax_amount=tax_amount,
+        total=total,
     )
 
 
@@ -345,15 +369,15 @@ def checkout(
             detail="Your shopping cart is empty. Add products before checking out.",
         )
 
-    # Calculate total
-    total_amount = 0.0
+    # Calculate subtotal, 8% tax, and total consistently with frontend
+    subtotal = 0.0
     order_items_to_create = []
 
     for c_item in cart_items:
         prod = c_item.product
         price = prod.price if prod else 0.0
-        line_total = price * c_item.quantity
-        total_amount += line_total
+        line_total = round_currency(price * c_item.quantity)
+        subtotal += line_total
 
         order_items_to_create.append(
             OrderItem(
@@ -366,10 +390,12 @@ def checkout(
             )
         )
 
+    sub, tax_amount, total_amount = calculate_order_totals(subtotal)
+
     # Create Order
     new_order = Order(
         user_id=current_user.id,
-        total_amount=round(total_amount, 2),
+        total_amount=total_amount,
         status="confirmed",
         shipping_address=shipping.model_dump(),
         items=order_items_to_create,
@@ -392,18 +418,49 @@ def checkout(
             size=oi.size,
             price=oi.price,
             quantity=oi.quantity,
-            line_total=round(oi.price * oi.quantity, 2),
+            line_total=round_currency(oi.price * oi.quantity),
         )
         for oi in new_order.items
     ]
 
     return OrderResponse(
         id=new_order.id,
+        subtotal=sub,
+        tax_amount=tax_amount,
         total_amount=new_order.total_amount,
         status=new_order.status,
         shipping_address=new_order.shipping_address,
         created_at=new_order.created_at,
         items=response_items,
+    )
+
+
+def _serialize_order(order: Order) -> OrderResponse:
+    """Serialize an Order ORM instance with computed subtotal and tax breakdown."""
+    items = [
+        OrderItemResponse(
+            id=oi.id,
+            product_id=oi.product_id,
+            product_name=oi.product_name,
+            product_image=oi.product_image,
+            size=oi.size,
+            price=oi.price,
+            quantity=oi.quantity,
+            line_total=round_currency(oi.price * oi.quantity),
+        )
+        for oi in order.items
+    ]
+    subtotal = round_currency(sum(item.line_total for item in items))
+    tax_amount = round_currency(max(order.total_amount - subtotal, 0.0))
+    return OrderResponse(
+        id=order.id,
+        subtotal=subtotal,
+        tax_amount=tax_amount,
+        total_amount=order.total_amount,
+        status=order.status,
+        shipping_address=order.shipping_address,
+        created_at=order.created_at,
+        items=items,
     )
 
 
@@ -422,33 +479,7 @@ def get_orders(
         .all()
     )
 
-    response = []
-    for order in orders:
-        items = [
-            OrderItemResponse(
-                id=oi.id,
-                product_id=oi.product_id,
-                product_name=oi.product_name,
-                product_image=oi.product_image,
-                size=oi.size,
-                price=oi.price,
-                quantity=oi.quantity,
-                line_total=round(oi.price * oi.quantity, 2),
-            )
-            for oi in order.items
-        ]
-        response.append(
-            OrderResponse(
-                id=order.id,
-                total_amount=order.total_amount,
-                status=order.status,
-                shipping_address=order.shipping_address,
-                created_at=order.created_at,
-                items=items,
-            )
-        )
-
-    return response
+    return [_serialize_order(order) for order in orders]
 
 
 @orders_router.get("/{order_id}", response_model=OrderResponse)
@@ -471,25 +502,4 @@ def get_order(
             detail=f"Order #{order_id} not found.",
         )
 
-    items = [
-        OrderItemResponse(
-            id=oi.id,
-            product_id=oi.product_id,
-            product_name=oi.product_name,
-            product_image=oi.product_image,
-            size=oi.size,
-            price=oi.price,
-            quantity=oi.quantity,
-            line_total=round(oi.price * oi.quantity, 2),
-        )
-        for oi in order.items
-    ]
-
-    return OrderResponse(
-        id=order.id,
-        total_amount=order.total_amount,
-        status=order.status,
-        shipping_address=order.shipping_address,
-        created_at=order.created_at,
-        items=items,
-    )
+    return _serialize_order(order)

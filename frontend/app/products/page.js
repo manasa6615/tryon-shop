@@ -19,27 +19,13 @@ const PRICE_TIERS = [
   { id: "above100", label: "$100 & Above", min: 100, max: null },
 ];
 
-function ProductsCatalogContent() {
-  const searchParams = useSearchParams();
-  const initialCategory = searchParams.get("category") || "all";
-  const initialSearch = searchParams.get("search") || "";
-
+function ProductsCatalogView({ initialCategory, initialSearch }) {
   const [category, setCategory] = useState(initialCategory);
   const [search, setSearch] = useState(initialSearch);
   const [priceTier, setPriceTier] = useState("all");
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-
-  // Sync state if URL search query changes
-  useEffect(() => {
-    if (searchParams.get("category")) {
-      setCategory(searchParams.get("category"));
-    }
-    if (searchParams.get("search") !== null) {
-      setSearch(searchParams.get("search"));
-    }
-  }, [searchParams]);
 
   useEffect(() => {
     async function fetchFilteredProducts() {
@@ -283,6 +269,20 @@ function ProductsCatalogContent() {
         </div>
       )}
     </div>
+  );
+}
+
+function ProductsCatalogContent() {
+  const searchParams = useSearchParams();
+  const initialCategory = searchParams.get("category") || "all";
+  const initialSearch = searchParams.get("search") || "";
+
+  return (
+    <ProductsCatalogView
+      key={searchParams.toString()}
+      initialCategory={initialCategory}
+      initialSearch={initialSearch}
+    />
   );
 }
 
