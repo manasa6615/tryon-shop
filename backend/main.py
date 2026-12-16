@@ -64,8 +64,13 @@ async def lifespan(app: FastAPI):
     if is_blob_enabled():
         print("[INFO] Storage mode: Vercel Blob (private store)")
     else:
-        LOCAL_ROOTS["uploads"].mkdir(parents=True, exist_ok=True)
-        LOCAL_ROOTS["results"].mkdir(parents=True, exist_ok=True)
+        # Only create local directories when not on Vercel (filesystem is read-only on Vercel).
+        # On Vercel without Blob configured the service will start but uploads will fail at
+        # request time — that is preferable to crashing every cold start.
+        is_vercel = bool(os.getenv("VERCEL"))
+        if not is_vercel:
+            LOCAL_ROOTS["uploads"].mkdir(parents=True, exist_ok=True)
+            LOCAL_ROOTS["results"].mkdir(parents=True, exist_ok=True)
         print(f"[INFO] Storage mode: Local fallback ({LOCAL_ROOTS['uploads']})")
 
     yield
